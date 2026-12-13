@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "promptscan"
+version = "0.1.0"
+description = "AST-based static analysis for LLM-integrated application code, with taint tracking and SARIF 2.1.0 output."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Nithishvelan M", email = "erenyeager1836@users.noreply.github.com" }
+]
+keywords = [
+    "security",
+    "appsec",
+    "sast",
+    "static-analysis",
+    "ast",
+    "taint-analysis",
+    "llm",
+    "llm-security",
+    "prompt-injection",
+    "owasp-llm-top-10",
+    "mcp",
+    "sarif",
+    "cwe",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: Software Development :: Quality Assurance",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "flake8>=6.0.0",
+]
+yaml = [
+    "pyyaml>=6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ErenYeager1836/promptscan"
+Repository = "https://github.com/ErenYeager1836/promptscan"
+Issues = "https://github.com/ErenYeager1836/promptscan/issues"
+
+[project.scripts]
+promptscan = "promptscan.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["promptscan*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+
+[tool.flake8]
+max-line-length = 100
+max-complexity = 20
+exclude = [".git", "__pycache__", "build", "dist", ".venv", "fixtures"]
