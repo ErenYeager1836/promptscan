@@ -17,9 +17,12 @@ from promptscan import __version__
 from promptscan.models import Confidence, Finding, ScanResult, Severity
 from promptscan.rules import RuleRegistry, get_default_registry
 
+#: The OASIS errata01 schema URL. Deliberately not the commonly copy-pasted
+#: `oasis-tcs/sarif-spec/master/Schemata/...` GitHub path, which now 404s: CI
+#: validates this tool's output against the exact URL it declares here.
 SARIF_SCHEMA = (
-    "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/"
-    "Schemata/sarif-schema-2.1.0.json"
+    "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/"
+    "sarif-schema-2.1.0.json"
 )
 
 INFORMATION_URI = "https://github.com/ErenYeager1836/promptscan"

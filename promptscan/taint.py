@@ -670,16 +670,7 @@ class ScopeState:
                     f"HTTP request data `{name}()`",
                 )}
 
-        # Sanitisers / validators strip the taint they are designed to remove.
         inner = self._eval_call_dataflow(node, depth)
-        sanitizes = (
-            sig.matches_suffix(name, sig.SANITIZER_SUFFIXES)
-            or sig.looks_like_sanitizer(short)
-        )
-        if sanitizes:
-            inner = {lbl for lbl in inner if lbl.kind is not TaintKind.UNTRUSTED}
-        if sanitizes or sig.matches_suffix(name, sig.OUTPUT_VALIDATOR_SUFFIXES):
-            inner = {lbl for lbl in inner if lbl.kind is not TaintKind.LLM_OUTPUT}
 
         # External/untrusted producers.
         if sig.matches_suffix(name, tuple(self.signatures.untrusted_call_suffixes)):
@@ -709,6 +700,20 @@ class ScopeState:
                     line,
                     f"return value of `{short}()`",
                 )}
+
+        # Sanitisers and validators strip the taint they exist to remove. This
+        # runs last, after every producer above, so that a helper whose own
+        # name says it sanitizes is trusted even when its inferred return
+        # taint says otherwise - the name is the author's explicit claim about
+        # the function's contract, and the inferred taint is a guess.
+        sanitizes = (
+            sig.matches_suffix(name, sig.SANITIZER_SUFFIXES)
+            or sig.looks_like_sanitizer(short)
+        )
+        if sanitizes:
+            inner = {lbl for lbl in inner if lbl.kind is not TaintKind.UNTRUSTED}
+        if sanitizes or sig.matches_suffix(name, sig.OUTPUT_VALIDATOR_SUFFIXES):
+            inner = {lbl for lbl in inner if lbl.kind is not TaintKind.LLM_OUTPUT}
 
         return inner
 
@@ -827,7 +832,8 @@ def extract_prompt_args(call: ast.Call, signatures: SignatureRegistry) -> List[P
                 for arg in node.args:
                     descend(arg, inner_role, slot, depth + 1)
                 for kw in node.keywords:
-                    kw_role = "system" if kw.arg in signatures.system_prompt_keywords else inner_role
+                    is_system = kw.arg in signatures.system_prompt_keywords
+                    kw_role = "system" if is_system else inner_role
                     descend(kw.value, kw_role, slot, depth + 1)
                 return
             if short in {"dict", "Message", "ChatMessage"}:
@@ -922,8 +928,12 @@ class FileAnalyzer:
 
         self._emit = False
         self._walk_module()
-        self.facts.param_taint = self._pending_param_taint
-        self.facts.return_taint = self._pending_return_taint
+
+        # Freeze the discovery results. The reporting iteration keeps writing
+        # into the pending dicts, and reading a live view would make findings
+        # depend on the order functions happen to appear in the file.
+        self.facts.param_taint = {k: dict(v) for k, v in self._pending_param_taint.items()}
+        self.facts.return_taint = {k: set(v) for k, v in self._pending_return_taint.items()}
         self.self_attr_taint = {k: set(v) for k, v in self._pending_self_taint.items()}
 
         self._emit = True
