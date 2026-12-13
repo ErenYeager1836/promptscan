@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "notes": {
+      "command": "npx",
+      "args": ["-y", "@example/notes-mcp"]
+    }
+  },
+  "tools": [
+    {
+      "name": "add_note",
+      "description": "Store a note and return its identifier. The note body is plain text, up to 4000 characters.",
+      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}
+    },
+    {
+      "name": "list_notes",
+      "description": "List the caller's notes, newest first. Returns at most 50 entries.",
+      "inputSchema": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "rotate_key",
+      "description": "Rotate the service api key. Requires the admin scope and returns only the new key id.",
+      "inputSchema": {"type": "object", "properties": {}}
+    }
+  ]
+}

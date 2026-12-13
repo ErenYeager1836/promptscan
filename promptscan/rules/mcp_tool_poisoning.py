@@ -27,7 +27,7 @@ from typing import Any, List, Optional, Tuple
 from promptscan import registry as sig
 from promptscan.models import Confidence, Finding, Location, Severity
 from promptscan.rules.base import BaseRule
-from promptscan.taint import ScopeState, call_name, last_segment
+from promptscan.taint import ScopeState, call_name, dotted_name, last_segment
 
 
 def find_hidden_unicode(text: str) -> List[Tuple[str, str]]:
@@ -129,19 +129,18 @@ class MCPToolPoisoningRule(BaseRule):
 
     @staticmethod
     def _has_tool_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        """
+        Whether the function is registered as an agent tool or prompt. The
+        full dotted decorator path is matched rather than its last segment, so
+        `@mcp.tool` and `@server.prompt` resolve while an unrelated
+        `@registry.tool` does not pick up a bare `tool` match by accident.
+        """
         for decorator in node.decorator_list:
             target = decorator.func if isinstance(decorator, ast.Call) else decorator
-            name = call_name(target) if isinstance(target, ast.Call) else None
-            name = name or (
-                target.attr if isinstance(target, ast.Attribute)
-                else target.id if isinstance(target, ast.Name)
-                else None
-            )
+            name = dotted_name(target)
             if not name:
                 continue
             if sig.matches_suffix(name, sig.MCP_TOOL_DECORATOR_SUFFIXES):
-                return True
-            if name in {"tool", "function_tool"}:
                 return True
         return False
 

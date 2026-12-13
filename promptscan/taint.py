@@ -407,10 +407,17 @@ class ScopeState:
         self.facts = analyzer.facts
         self.scope_name = scope_name
         self.env: Dict[str, TaintSet] = env if env is not None else {}
-        #: Variable keys observed being handed to a model as a prompt.
-        self.prompt_vars: Dict[str, int] = {}
-        #: Keys whose value came out of a model call in this scope.
         self.emit = True
+
+    @property
+    def prompt_vars(self) -> Dict[str, int]:
+        """
+        Variable keys handed to a model as a prompt anywhere in this file.
+        File-wide and name-based rather than per-scope, so `logger.debug(prompt)`
+        is recognised even though it precedes the model call that consumes
+        `prompt`.
+        """
+        return self.analyzer.prompt_vars
 
     # -- environment -------------------------------------------------------
 
@@ -514,7 +521,17 @@ class ScopeState:
             return set()
 
         if isinstance(node, ast.Name):
-            return set(self.env.get(node.id, ()))
+            if node.id in self.env:
+                return set(self.env[node.id])
+            if node.id in self.facts.secret_names:
+                # A module or class constant whose name says it holds a
+                # credential, e.g. `OPENAI_API_KEY = "sk-..."`.
+                return {TaintLabel(
+                    TaintKind.SECRET,
+                    getattr(node, "lineno", 0),
+                    f"credential-shaped constant `{node.id}`",
+                )}
+            return set()
 
         if isinstance(node, ast.Attribute):
             return self._eval_attribute(node, depth)
@@ -888,10 +905,16 @@ class FileAnalyzer:
         self._pending_self_taint: Dict[str, TaintSet] = {}
         #: Snapshot of instance-attribute taint from the discovery iteration.
         self.self_attr_taint: Dict[str, TaintSet] = {}
+        #: Variable keys handed to a model as a prompt, file-wide.
+        self.prompt_vars: Dict[str, int] = {}
 
     def record_self_attr(self, key: str, labels: TaintSet) -> None:
         """Accumulates instance-attribute taint for the next iteration."""
         self._pending_self_taint.setdefault(key, set()).update(labels)
+
+    def record_prompt_var(self, key: str, line: int) -> None:
+        """Records that `key` is handed to a model as a prompt."""
+        self.prompt_vars.setdefault(key, line)
 
     def run(self) -> None:
         """Performs the silent discovery iteration, then the reporting one."""
@@ -1363,7 +1386,7 @@ class FileAnalyzer:
                 for prompt_arg in site.prompt_args:
                     key = expr_key(prompt_arg.expr)
                     if key:
-                        state.prompt_vars[key] = getattr(node, "lineno", 0)
+                        self.record_prompt_var(key, getattr(node, "lineno", 0))
             self._record_call_arg_taint(node, state)
             if state.emit:
                 for hook in self.hooks.on_call:
