@@ -158,6 +158,13 @@ PASSTHROUGH_METHODS = frozenset({
 #: Methods whose *arguments* also flow into the result.
 ARG_PROPAGATING_METHODS = frozenset({"join", "format", "format_map", "append", "extend", "add"})
 
+#: Keyed lookups. The *key* does not flow into the result - `ALLOWED[user_key]`
+#: returns application-owned data however untrusted the key is - but the
+#: default does. Propagating the key here is a false-positive generator,
+#: because selecting among trusted values by untrusted key is the standard way
+#: to make untrusted input safe.
+KEYED_LOOKUP_METHODS = frozenset({"get", "pop", "setdefault", "getdefault"})
+
 #: Argument-position overrides for prompt extraction on Tier 2 methods.
 POSITIONAL_PROMPT_CALLS = frozenset({
     "invoke", "ainvoke", "run", "arun", "predict", "apredict", "stream",
@@ -419,6 +426,12 @@ class ScopeState:
             self.env[key] = set(labels)
         else:
             self.env.pop(key, None)
+        if labels and key.startswith("self."):
+            # Instance attributes are shared across methods, so record them
+            # file-wide. `self.plan = <model output>` in one method and
+            # `os.system(self.plan)` in another is a single real flow, and no
+            # per-scope environment can see both ends of it.
+            self.analyzer.record_self_attr(key, labels)
 
     def add(self, key: str, labels: TaintSet) -> None:
         if labels:
@@ -715,7 +728,14 @@ class ScopeState:
         if isinstance(node.func, ast.Attribute):
             labels |= self._eval(node.func.value, depth + 1)
 
-        if short in ARG_PROPAGATING_METHODS or short in PASSTHROUGH_METHODS:
+        if short in KEYED_LOOKUP_METHODS:
+            # Only the default value flows out; the lookup key does not.
+            if len(node.args) > 1:
+                labels |= self._eval(node.args[1], depth + 1)
+            for kw in node.keywords:
+                if kw.arg == "default":
+                    labels |= self._eval(kw.value, depth + 1)
+        elif short in ARG_PROPAGATING_METHODS:
             for arg in node.args:
                 labels |= self._eval(arg, depth + 1)
             for kw in node.keywords:
@@ -865,6 +885,13 @@ class FileAnalyzer:
         self._emit = False
         self._pending_param_taint: Dict[str, Dict[str, TaintKind]] = {}
         self._pending_return_taint: Dict[str, Set[TaintKind]] = {}
+        self._pending_self_taint: Dict[str, TaintSet] = {}
+        #: Snapshot of instance-attribute taint from the discovery iteration.
+        self.self_attr_taint: Dict[str, TaintSet] = {}
+
+    def record_self_attr(self, key: str, labels: TaintSet) -> None:
+        """Accumulates instance-attribute taint for the next iteration."""
+        self._pending_self_taint.setdefault(key, set()).update(labels)
 
     def run(self) -> None:
         """Performs the silent discovery iteration, then the reporting one."""
@@ -874,6 +901,7 @@ class FileAnalyzer:
         self._walk_module()
         self.facts.param_taint = self._pending_param_taint
         self.facts.return_taint = self._pending_return_taint
+        self.self_attr_taint = {k: set(v) for k, v in self._pending_self_taint.items()}
 
         self._emit = True
         self.llm_call_count = 0
@@ -916,6 +944,13 @@ class FileAnalyzer:
         for key, labels in outer.env.items():
             if "." in key or key.startswith("self"):
                 state.env[key] = set(labels)
+
+        # Instance attributes tainted anywhere in this file are visible to
+        # every method that takes `self`.
+        positional = list(node.args.posonlyargs) + list(node.args.args)
+        if positional and positional[0].arg == "self":
+            for key, labels in self.self_attr_taint.items():
+                state.env.setdefault(key, set()).update(labels)
 
         is_route = self._is_route_handler(node)
         recorded = self.facts.param_taint.get(qualname, {})
@@ -1059,7 +1094,10 @@ class FileAnalyzer:
         if isinstance(stmt, ast.If):
             self._visit_expr(stmt.test, state)
             self._fire_test_hooks(stmt, state)
+            cleared = self._guard_cleared_keys(stmt, state)
             self._exec_branches([stmt.body, stmt.orelse], state, qualname)
+            for key in cleared:
+                state.env.pop(key, None)
             return
 
         if isinstance(stmt, ast.While):
@@ -1123,6 +1161,124 @@ class FileAnalyzer:
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.expr):
                 self._visit_expr(child, state)
+
+    def _guard_cleared_keys(self, stmt: ast.If, state: ScopeState) -> Set[str]:
+        """
+        Recognises the guard-clause idiom and returns the variable keys whose
+        taint it removes:
+
+            if host not in ALLOWED_HOSTS:
+                raise ValueError(...)
+            requests.get(f"https://{host}/...")      # host is constrained here
+
+        The body must terminate (raise / return / exit), and the test must
+        constrain a variable against a trusted collection or literal, or call
+        a validator on it. Early-return validation is how most real code
+        sanitizes, so not modelling it is a large false-positive source.
+        """
+        if not self._body_terminates(stmt.body):
+            return set()
+        return self._constrained_keys(stmt.test, state)
+
+    @staticmethod
+    def _body_terminates(body: Sequence[ast.stmt]) -> bool:
+        """Whether a branch body always leaves the surrounding flow."""
+        if not body:
+            return False
+        last = body[-1]
+        if isinstance(last, (ast.Raise, ast.Return, ast.Continue, ast.Break)):
+            return True
+        if isinstance(last, ast.Expr) and isinstance(last.value, ast.Call):
+            name = call_name(last.value) or ""
+            return last_segment(name) in {
+                "exit", "_exit", "abort", "fail", "die", "bail", "halt",
+            }
+        return False
+
+    def _constrained_keys(self, test: ast.expr, state: ScopeState) -> Set[str]:
+        """Variable keys that `test` constrains to a trusted set of values."""
+        cleared: Set[str] = set()
+
+        if isinstance(test, ast.BoolOp):
+            for value in test.values:
+                cleared |= self._constrained_keys(value, state)
+            return cleared
+
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            inner = test.operand
+            # `if not x in ALLOWED: raise` and `if not validate(x): raise`
+            if isinstance(inner, ast.Compare):
+                cleared |= self._compare_constrains(inner, state, negated=True)
+            elif isinstance(inner, ast.Call):
+                cleared |= self._call_constrains(inner, state)
+            return cleared
+
+        if isinstance(test, ast.Compare):
+            return self._compare_constrains(test, state, negated=False)
+
+        if isinstance(test, ast.Call):
+            # `if is_unsafe(x): raise` cannot be distinguished from a
+            # constraint without reading the callee, so only an explicitly
+            # negated validator (handled above) clears taint here.
+            return cleared
+
+        return cleared
+
+    def _compare_constrains(
+        self, node: ast.Compare, state: ScopeState, negated: bool
+    ) -> Set[str]:
+        cleared: Set[str] = set()
+        operands = [node.left] + list(node.comparators)
+
+        for index, op in enumerate(node.ops):
+            left, right = operands[index], operands[index + 1]
+
+            # `x not in TRUSTED` (guard raises) or `not (x in TRUSTED)`
+            constrains_membership = (
+                isinstance(op, ast.NotIn) and not negated
+            ) or (isinstance(op, ast.In) and negated)
+            constrains_equality = (
+                isinstance(op, ast.NotEq) and not negated
+            ) or (isinstance(op, ast.Eq) and negated)
+
+            if not (constrains_membership or constrains_equality):
+                continue
+
+            key = expr_key(left)
+            if key and key in state.env and self._is_trusted_operand(right, state):
+                cleared.add(key)
+
+        return cleared
+
+    def _call_constrains(self, node: ast.Call, state: ScopeState) -> Set[str]:
+        """`if not validate(x): raise` constrains every argument of `validate`."""
+        name = call_name(node) or method_name(node) or ""
+        if not (
+            sig.looks_like_sanitizer(last_segment(name) or name)
+            or sig.matches_suffix(name, sig.OUTPUT_VALIDATOR_SUFFIXES)
+        ):
+            return set()
+        cleared: Set[str] = set()
+        for arg in node.args:
+            key = expr_key(arg)
+            if key and key in state.env:
+                cleared.add(key)
+        return cleared
+
+    @staticmethod
+    def _is_trusted_operand(node: ast.expr, state: ScopeState) -> bool:
+        """
+        Whether the comparison's other side is application-owned: a literal, a
+        literal collection, or an untainted name.
+        """
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, (ast.Set, ast.List, ast.Tuple, ast.Dict)):
+            return True
+        key = expr_key(node)
+        if key is not None:
+            return key not in state.env
+        return False
 
     def _exec_branches(
         self,
