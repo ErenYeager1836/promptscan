@@ -48,6 +48,26 @@ def describe_splice(expr: ast.expr, label: TaintLabel) -> str:
     return f"string interpolation on line {label.origin_line}"
 
 
+def describe_slot(prompt_arg: PromptArg) -> str:
+    """
+    Names the prompt position in a way that matches what the code actually
+    says. A system-role message inside a `messages=[...]` list must not be
+    described as "the system prompt (`messages`)" - the keyword is `messages`,
+    and the system role comes from the message dict.
+    """
+    if prompt_arg.is_system:
+        if prompt_arg.slot in {"messages", "message", "contents", "input"}:
+            return f"a system-role message inside `{prompt_arg.slot}`"
+        if prompt_arg.slot == "template":
+            return "a system-role prompt template"
+        return f"the system prompt (`{prompt_arg.slot}`)"
+    if prompt_arg.slot == "arg0":
+        return "the prompt argument"
+    if prompt_arg.slot == "template":
+        return "the prompt template"
+    return f"the `{prompt_arg.slot}` prompt argument"
+
+
 def template_name(node: ast.Call) -> Optional[str]:
     """Returns the short name when `node` constructs a prompt template."""
     name = call_name(node)
@@ -155,11 +175,7 @@ class UntrustedPromptRule(BaseRule):
         base_confidence: Confidence,
     ) -> None:
         splice = describe_splice(prompt_arg.expr, label)
-        where = (
-            f"the system prompt (`{prompt_arg.slot}`)"
-            if prompt_arg.is_system
-            else f"the `{prompt_arg.slot}` prompt argument"
-        )
+        where = describe_slot(prompt_arg)
         severity = Severity.CRITICAL if prompt_arg.is_system else Severity.HIGH
 
         self.report(
@@ -188,8 +204,8 @@ class UntrustedPromptRule(BaseRule):
         self.report(
             node,
             message=(
-                f"{label.origin_desc} is used as the system prompt (`{prompt_arg.slot}`) "
-                f"of `{target}()`. Caller-controlled text in a system/developer role "
+                f"{label.origin_desc} is used as {describe_slot(prompt_arg)} of "
+                f"`{target}()`. Caller-controlled text in a system/developer role "
                 f"grants the caller the application's own instruction channel."
             ),
             severity=Severity.HIGH,
