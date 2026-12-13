@@ -537,6 +537,9 @@ class ScopeState:
             return self._eval_attribute(node, depth)
 
         if isinstance(node, ast.Subscript):
+            env_secret = self._env_subscript_label(node)
+            if env_secret is not None:
+                return env_secret
             labels = self._eval(node.value, depth + 1)
             key = expr_key(node.value)
             if key:
@@ -601,7 +604,41 @@ class ScopeState:
                 labels |= self._eval(child, depth + 1)
         return labels
 
+    def _env_subscript_label(self, node: ast.Subscript) -> Optional[TaintSet]:
+        """
+        Resolves `os.environ["NAME"]` using the variable's own name. Returns a
+        SECRET set for credential-shaped names, an empty set for ordinary
+        configuration, and None when this is not an environment lookup at all.
+
+        `os.environ` is used far more for configuration than for credentials,
+        so treating every lookup as a secret reported things like
+        `os.getenv("EMBEDDING_MODEL")` as a credential leak.
+        """
+        base = dotted_name(node.value)
+        if not base or not sig.matches_suffix(base, sig.SECRET_LOOKUP_ROOTS):
+            return None
+
+        slice_node = node.slice
+        if isinstance(slice_node, ast.Constant) and isinstance(slice_node.value, str):
+            if sig.env_name_is_secret(slice_node.value):
+                return {TaintLabel(
+                    TaintKind.SECRET,
+                    getattr(node, "lineno", 0),
+                    f"credential from `{base}['{slice_node.value}']`",
+                )}
+            return set()
+
+        # A computed key could be anything; stay quiet rather than guess.
+        return set()
+
     def _eval_attribute(self, node: ast.Attribute, depth: int) -> TaintSet:
+        if node.attr in sig.VALIDATED_OUTPUT_ATTRS:
+            # `response.choices[0].message.parsed` is validated against a
+            # schema by the SDK. That is precisely the remediation PS-102 and
+            # PS-105 ask for, so the rules must not then fire on the result.
+            inner = self._eval(node.value, depth + 1)
+            return {lbl for lbl in inner if lbl.kind is not TaintKind.LLM_OUTPUT}
+
         key = dotted_name(node)
 
         if key:
@@ -636,7 +673,14 @@ class ScopeState:
                     f"credential-shaped attribute `{key}`",
                 )}
 
-        return self._eval(node.value, depth + 1)
+        inner = self._eval(node.value, depth + 1)
+        if node.attr.lower() in sig.CREDENTIAL_METADATA_ATTRS:
+            # Reading an identifier or metadata field off a credential object
+            # yields metadata, not the secret. Without this, logging
+            # `pat.token.id` rather than the token - the careful thing to do -
+            # was reported as a credential written to logs.
+            inner = {lbl for lbl in inner if lbl.kind is not TaintKind.SECRET}
+        return inner
 
     def _eval_call(self, node: ast.Call, depth: int) -> TaintSet:
         name = call_name(node) or ""
@@ -652,9 +696,20 @@ class ScopeState:
                 f"model response from `{site.name}()`",
             )}
 
-        # Secret accessors.
+        # Secret accessors. `os.getenv("X")` is judged by the name of X, for
+        # the same reason as the `os.environ[...]` case above.
         if sig.matches_suffix(name, sig.SECRET_LOOKUP_ROOTS):
-            return {TaintLabel(TaintKind.SECRET, line, f"credential lookup `{name}()`")}
+            if node.args and isinstance(node.args[0], ast.Constant) \
+                    and isinstance(node.args[0].value, str):
+                variable = node.args[0].value
+                if not sig.env_name_is_secret(variable):
+                    return set()
+                return {TaintLabel(
+                    TaintKind.SECRET, line, f"credential from `{name}('{variable}')`",
+                )}
+            # A computed variable name could be anything; staying quiet beats
+            # guessing. Measured, the guessing branch produced only noise.
+            return set()
 
         # `request.get_json()`, `request.form.get(...)`, ...
         if isinstance(node.func, ast.Attribute):
@@ -1115,9 +1170,9 @@ class FileAnalyzer:
         if isinstance(stmt, ast.Return):
             if stmt.value is not None:
                 self._visit_expr(stmt.value, state)
-                kinds = state.kinds_of(stmt.value)
-                if kinds and qualname:
-                    self._pending_return_taint.setdefault(qualname, set()).update(kinds)
+                kind = self._propagated_kind(state.kinds_of(stmt.value))
+                if kind is not None and qualname:
+                    self._pending_return_taint.setdefault(qualname, set()).add(kind)
             return
 
         if isinstance(stmt, ast.Expr):
@@ -1428,18 +1483,40 @@ class FileAnalyzer:
             slot = index + offset
             if slot >= len(positional):
                 break
-            kinds = state.kinds_of(arg_expr)
-            if kinds:
+            kind = self._propagated_kind(state.kinds_of(arg_expr))
+            if kind is not None:
                 bucket = self._pending_param_taint.setdefault(target, {})
-                bucket[positional[slot].arg] = next(iter(sorted(kinds, key=lambda k: k.value)))
+                bucket[positional[slot].arg] = kind
 
         known = {a.arg for a in positional + list(func_node.args.kwonlyargs)}
         for kw in node.keywords:
             if kw.arg and kw.arg in known:
-                kinds = state.kinds_of(kw.value)
-                if kinds:
+                kind = self._propagated_kind(state.kinds_of(kw.value))
+                if kind is not None:
                     bucket = self._pending_param_taint.setdefault(target, {})
-                    bucket[kw.arg] = next(iter(sorted(kinds, key=lambda k: k.value)))
+                    bucket[kw.arg] = kind
+
+    @staticmethod
+    def _propagated_kind(kinds: Set[TaintKind]) -> Optional[TaintKind]:
+        """
+        Which taint kind, if any, crosses a function boundary.
+
+        SECRET is deliberately excluded. Measured across the three evaluation
+        repositories, inferring "this parameter holds a credential" from one
+        caller produced eight findings and every one was wrong: parameters
+        named `item`, `endpoint`, and `picture_url` were reported as
+        credentials in logs. A credential is recognised from its own source -
+        an environment lookup with a credential-shaped name, or a
+        credential-shaped identifier - not from a single call site.
+
+        UNTRUSTED outranks LLM_OUTPUT when both reach a parameter, because the
+        untrusted path is the one that starts an attack.
+        """
+        if TaintKind.UNTRUSTED in kinds:
+            return TaintKind.UNTRUSTED
+        if TaintKind.LLM_OUTPUT in kinds:
+            return TaintKind.LLM_OUTPUT
+        return None
 
     def _find_function(
         self, qualname: str

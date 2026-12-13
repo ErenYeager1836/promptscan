@@ -1,0 +1,85 @@
+name: 'promptscan LLM Security Scanner'
+description: 'Static analysis for LLM-integrated Python code: untrusted input in prompts, model output in dangerous sinks. Native SARIF 2.1.0 for GitHub Code Scanning.'
+author: 'Nithishvelan M'
+branding:
+  icon: 'shield'
+  color: 'purple'
+
+inputs:
+  target:
+    description: 'Path to a Python file or directory to scan'
+    required: false
+    default: '.'
+  format:
+    description: 'Output format (console, json, sarif)'
+    required: false
+    default: 'sarif'
+  output:
+    description: 'Report file path'
+    required: false
+    default: 'promptscan.sarif'
+  severity:
+    description: 'Minimum severity to report (CRITICAL, HIGH, MEDIUM, LOW, INFO)'
+    required: false
+    default: 'LOW'
+  fail-on:
+    description: 'Exit 1 when a finding reaches this severity (CRITICAL, HIGH, MEDIUM, LOW, NEVER)'
+    required: false
+    default: 'HIGH'
+  disable-rules:
+    description: 'Space-separated rule IDs to disable (e.g. "PS-104 PS-106")'
+    required: false
+    default: ''
+  registry:
+    description: 'Path to a JSON/YAML file of extra provider signatures'
+    required: false
+    default: ''
+  include-tests:
+    description: 'Scan test directories, which are excluded by default'
+    required: false
+    default: 'false'
+  python-version:
+    description: 'Python version used to run the scanner'
+    required: false
+    default: '3.12'
+
+outputs:
+  report:
+    description: 'Path to the generated report'
+    value: ${{ inputs.output }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install promptscan
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        pip install "${{ github.action_path }}"
+
+    - name: Run promptscan
+      shell: bash
+      run: |
+        set -o pipefail
+        ARGS=(
+          "--format" "${{ inputs.format }}"
+          "--output" "${{ inputs.output }}"
+          "--severity" "${{ inputs.severity }}"
+          "--fail-on" "${{ inputs.fail-on }}"
+        )
+        if [ -n "${{ inputs.registry }}" ]; then
+          ARGS+=("--registry" "${{ inputs.registry }}")
+        fi
+        if [ "${{ inputs.include-tests }}" = "true" ]; then
+          ARGS+=("--include-tests")
+        fi
+        for rule in ${{ inputs.disable-rules }}; do
+          ARGS+=("--disable-rule" "$rule")
+        done
+        echo "Running: promptscan ${{ inputs.target }} ${ARGS[*]}"
+        promptscan "${{ inputs.target }}" "${ARGS[@]}"

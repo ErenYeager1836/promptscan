@@ -22,7 +22,7 @@ PAIRS = [
     ("ps101_untrusted_prompt_vulnerable.py", "ps101_untrusted_prompt_safe.py", "PS-101", 10),
     ("ps102_output_sink_vulnerable.py", "ps102_output_sink_safe.py", "PS-102", 19),
     ("ps103_ps104_sensitive_vulnerable.py", "ps103_ps104_sensitive_safe.py", "PS-103", 4),
-    ("ps103_ps104_sensitive_vulnerable.py", "ps103_ps104_sensitive_safe.py", "PS-104", 4),
+    ("ps103_ps104_sensitive_vulnerable.py", "ps103_ps104_sensitive_safe.py", "PS-104", 3),
     ("ps105_security_decision_vulnerable.py", "ps105_security_decision_safe.py", "PS-105", 8),
     ("ps106_mcp_tool_vulnerable.py", "ps106_mcp_tool_safe.py", "PS-106", 5),
     ("ps107_agent_tools_vulnerable.py", "ps107_agent_tools_safe.py", "PS-107", 5),

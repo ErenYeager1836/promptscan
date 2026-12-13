@@ -107,7 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-tests",
         action="store_true",
-        help="Scan test directories, which are excluded by default.",
+        help=(
+            "Scan test, example, evaluation, and benchmark directories, which "
+            "are excluded by default."
+        ),
     )
     parser.add_argument(
         "--assume-untrusted-params",

@@ -81,13 +81,3 @@ def log_the_prompt():
         messages=[{"role": "user", "content": prompt}],
     )
 
-
-def log_the_completion(question):
-    # PS-104: the completion itself is logged (LOW; completions echo context).
-    response = oai.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[{"role": "user", "content": question}],
-    )
-    answer = response.choices[0].message.content
-    logger.info("model said: %s", answer)
-    return answer

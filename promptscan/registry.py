@@ -227,10 +227,10 @@ UNTRUSTED_CALL_SUFFIXES: Tuple[str, ...] = (
     "BeautifulSoup", "extract_text", "partition", "partition_pdf",
     # Database reads.
     "fetchone", "fetchall", "fetchmany", "scalar", "scalar_one", "scalars",
-    "first", "one", "one_or_none",
     # Retrieval / vector search results (indirect prompt injection, LLM08).
     "similarity_search", "similarity_search_with_score", "max_marginal_relevance_search",
-    "get_relevant_documents", "aget_relevant_documents", "retrieve",
+    "get_relevant_documents", "aget_relevant_documents",
+    "as_retriever_results", "query_vector", "search_documents",
 )
 
 #: File-read entry points. These are only treated as untrusted when the path
@@ -263,11 +263,74 @@ SECRET_LOOKUP_ROOTS: Tuple[str, ...] = (
     "get_secret_value",
 )
 
-#: Identifier substrings that mark a variable as secret-bearing.
+#: Identifier fragments that mark a variable as secret-bearing.
+#:
+#: Measured on real repositories, a bare "token" fragment was the single
+#: largest false-positive source in the whole tool: it matches `total_tokens`,
+#: `token_count`, `token_id`, `token_type`, `max_tokens`, and every other
+#: tokenizer and usage-accounting identifier in an LLM codebase. The fragments
+#: here are therefore specific, and `SECRET_NAME_EXCLUSIONS` vetoes the
+#: accounting and metadata senses that remain.
 SECRET_NAME_HINTS: Tuple[str, ...] = (
-    "api_key", "apikey", "secret", "password", "passwd", "token",
-    "credential", "private_key", "access_key", "auth_key", "bearer",
-    "session_key", "client_secret", "db_password", "connection_string",
+    "api_key", "apikey", "api_secret", "secret_key", "client_secret",
+    "access_token", "refresh_token", "auth_token", "api_token",
+    "bearer_token", "id_token", "session_token", "oauth_token",
+    "private_key", "access_key", "secret_access_key", "auth_key",
+    "session_key", "signing_key", "encryption_key",
+    "password", "passwd", "passphrase",
+    "credentials", "credential_value",
+    "db_password", "connection_string", "dsn_password",
+)
+
+#: Fragments that veto a secret-name match. An identifier containing any of
+#: these is accounting, configuration, or protocol metadata, not a credential.
+SECRET_NAME_EXCLUSIONS: Tuple[str, ...] = (
+    "count", "total", "usage", "limit", "max_", "min_", "num_", "length",
+    "_len", "size", "quota", "budget", "price", "cost", "rate",
+    "_id", "_ids", "_type", "_name", "_names", "_kind", "_class",
+    "_at", "_on", "_ts", "expiry", "expires", "expiration", "ttl",
+    "_url", "_uri", "_path", "_host", "_port", "_scheme", "_header",
+    "_field", "_prefix", "_suffix", "_pattern", "_regex", "_format",
+    "encoder", "encoding", "tokenizer", "tokenize", "truncat",
+    "placeholder", "redacted", "masked", "example", "dummy", "fake",
+    "is_", "has_", "should_", "enable", "disable", "required",
+    "claim", "claims", "payload", "profile", "scope", "issuer",
+)
+
+#: Attributes that return *metadata about* a credential rather than the
+#: credential itself. `pat.token.id`, `key.prefix`, and `cred.expires_at` are
+#: exactly what careful code logs instead of the secret, so propagating SECRET
+#: through these reports the correct implementation as the defect.
+CREDENTIAL_METADATA_ATTRS: FrozenSet[str] = frozenset({
+    "id", "pk", "uuid", "ident", "identifier", "name", "label", "title",
+    "type", "kind", "category", "provider", "issuer", "algorithm", "alg",
+    "prefix", "suffix", "last_four", "last4", "masked", "redacted", "hint",
+    "fingerprint", "digest", "checksum", "hash",
+    "created", "created_at", "updated_at", "expires_at", "expiry",
+    "expires_in", "not_before", "issued_at", "revoked_at", "rotated_at",
+    "count", "length", "size", "version", "status", "state", "scope",
+    "scopes", "tenant_id", "workspace_id", "account_id", "user_id",
+    "owner_id", "description", "metadata", "tags",
+})
+
+#: Environment-variable name fragments that indicate the value is a secret.
+#: `os.environ` is overwhelmingly used for configuration, so treating every
+#: lookup as a credential produced findings on things like
+#: `os.getenv("EMBEDDING_MODEL")`. The variable's own name is the signal.
+SECRET_ENV_HINTS: Tuple[str, ...] = (
+    "key", "secret", "token", "password", "passwd", "passphrase",
+    "credential", "auth", "dsn", "private", "signature", "salt",
+    "cert", "pem", "session", "cookie", "webhook",
+)
+
+#: Environment-variable name fragments that veto the above.
+SECRET_ENV_EXCLUSIONS: Tuple[str, ...] = (
+    "keyword", "key_prefix", "keyfile", "key_path", "key_name", "key_id",
+    "auth_enabled", "auth_mode", "auth_type", "auth_url", "auth_provider",
+    "auth_required", "auth_header", "token_limit", "max_token",
+    "token_count", "tokenizer", "session_timeout", "session_ttl",
+    "cookie_name", "cookie_domain", "cookie_samesite", "cookie_secure",
+    "webhook_url", "cert_path", "cert_file",
 )
 
 #: Calls that neutralise taint for prompt-construction purposes: the value is
@@ -320,6 +383,13 @@ OUTPUT_VALIDATOR_SUFFIXES: Tuple[str, ...] = (
     "shlex.quote", "shlex.split", "html.escape", "escape", "quote",
     "int", "float", "bool", "Decimal", "uuid.UUID", "UUID",
 )
+
+#: Response attributes that return SDK-validated structured output. Reading
+#: one means the provider enforced a schema, which is exactly the fix PS-105
+#: recommends, so the rule must not then fire on the result.
+VALIDATED_OUTPUT_ATTRS: FrozenSet[str] = frozenset({
+    "parsed", "parsed_arguments",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -656,9 +726,26 @@ def matches_suffix(dotted_name: str, suffixes: Tuple[str, ...]) -> Optional[str]
 
 
 def looks_like_secret_name(identifier: str) -> bool:
-    """Whether an identifier name suggests it holds a credential."""
-    lowered = identifier.lower()
+    """
+    Whether an identifier name suggests it holds a credential, after vetoing
+    the accounting, configuration, and protocol-metadata senses.
+    """
+    lowered = identifier.lower().rsplit(".", 1)[-1]
+    if any(veto in lowered for veto in SECRET_NAME_EXCLUSIONS):
+        return False
     return any(hint in lowered for hint in SECRET_NAME_HINTS)
+
+
+def env_name_is_secret(variable: str) -> bool:
+    """
+    Whether an environment-variable name indicates a credential. Applied to
+    the literal key of `os.environ[...]` / `os.getenv(...)`, so configuration
+    reads are not treated as secrets.
+    """
+    lowered = variable.lower()
+    if any(veto in lowered for veto in SECRET_ENV_EXCLUSIONS):
+        return False
+    return any(hint in lowered for hint in SECRET_ENV_HINTS)
 
 
 def find_sink(dotted_name: str) -> Optional[SinkSpec]:

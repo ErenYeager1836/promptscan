@@ -33,7 +33,18 @@ class ScannerEngine:
         ".next", ".nuxt", "htmlcov",
     }
 
-    DEFAULT_TEST_DIRS: Set[str] = {"tests", "test", "testing", "testdata"}
+    #: Directories excluded by default and re-included with `--include-tests`.
+    #: Example, evaluation, and benchmark trees are deliberately insecure or
+    #: throwaway by nature, so findings there are noise a reviewer has to wade
+    #: through before reaching anything that ships. Measured, these accounted
+    #: for three of the remaining findings across the evaluation repositories,
+    #: none of which was in production code.
+    DEFAULT_TEST_DIRS: Set[str] = {
+        "tests", "test", "testing", "testdata", "test_data",
+        "examples", "example", "samples", "sample", "demo", "demos",
+        "evals", "eval", "evaluation", "benchmarks", "benchmark",
+        "fixtures", "cookbook", "notebooks",
+    }
 
     #: JSON filenames worth inspecting for MCP tool definitions. Scanning every
     #: JSON file in a repository is slow and noisy, so the default is a name

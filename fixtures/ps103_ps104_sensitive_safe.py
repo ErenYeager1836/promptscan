@@ -95,3 +95,36 @@ def print_the_completion(question):
         messages=[{"role": "user", "content": question}],
     )
     print(response.choices[0].message.content)
+
+
+def log_the_completion(question):
+    # Deliberately NOT reported. "Any completion written to any log sink" was
+    # implemented and then removed after measuring it: on crewAI it produced
+    # 46 findings, almost all `logging.debug(f"delta: {chunk}")` inside
+    # provider adapters. Whether completions may be logged is a data-retention
+    # policy decision, not something a call site reveals.
+    response = oai.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": question}],
+    )
+    answer = response.choices[0].message.content
+    logger.info("model said: %s", answer)
+    return answer
+
+
+def env_config_is_not_a_secret():
+    # Correct: os.environ is used far more for configuration than for
+    # credentials, so the variable's own name decides. A model name is config.
+    model = os.environ["EMBEDDING_MODEL"]
+    logger.info("embedding model set: %s", model)
+    return model
+
+
+def token_accounting_is_not_a_credential(response):
+    # Correct: `total_tokens` / `token_count` / `token_id` are accounting and
+    # metadata identifiers. A bare "token" fragment matching these was the
+    # single largest false-positive source measured across all three repos.
+    total_tokens = response.usage.total_tokens
+    max_tokens = 4096
+    token_count = total_tokens
+    logger.info("used %s of %s tokens (%s)", total_tokens, max_tokens, token_count)

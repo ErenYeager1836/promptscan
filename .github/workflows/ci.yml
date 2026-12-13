@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test & Lint (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install development tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest flake8
+          pip install -e .
+
+      - name: Lint with flake8
+        run: |
+          # Hard failure on syntax errors and undefined names.
+          flake8 promptscan tests --count --select=E9,F63,F7,F82 --show-source --statistics
+          # Full lint. The complexity ceiling is high on purpose: the AST
+          # statement and expression dispatchers are inherently wide switch
+          # statements, and splitting them would obscure the walk rather than
+          # simplify it.
+          flake8 promptscan tests --count --max-line-length=100 --max-complexity=40 --statistics
+
+      - name: Run tests
+        run: python -m pytest tests -q
+
+      - name: Self-scan (must report zero findings)
+        run: |
+          python -m promptscan promptscan --format console --fail-on LOW
+          python -m promptscan promptscan --sarif self-scan.sarif --fail-on LOW
+          python - <<'PY'
+          import json
+          with open("self-scan.sarif", encoding="utf-8") as handle:
+              doc = json.load(handle)
+          results = doc["runs"][0]["results"]
+          assert results == [], f"self-scan regressed: {results}"
+          print("self-scan clean")
+          PY
+
+      - name: Validate SARIF against the official OASIS 2.1.0 schema
+        run: |
+          pip install jsonschema
+          python -m promptscan fixtures --include-tests --sarif fixtures.sarif --fail-on NEVER
+          curl -sSfLo sarif-schema.json \
+            https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json
+          python - <<'PY'
+          import json
+          import jsonschema
+
+          with open("sarif-schema.json", encoding="utf-8") as handle:
+              schema = json.load(handle)
+          with open("fixtures.sarif", encoding="utf-8") as handle:
+              document = json.load(handle)
+
+          errors = sorted(
+              jsonschema.Draft7Validator(schema).iter_errors(document),
+              key=lambda e: list(e.path),
+          )
+          for error in errors[:10]:
+              print(list(error.path), error.message)
+          assert not errors, f"{len(errors)} SARIF schema violations"
+          print(f"SARIF valid: {len(document['runs'][0]['results'])} results")
+          PY
+
+      - name: Verify the fixture pairs still pin false-positive behaviour
+        run: |
+          # Every safe fixture must be clean at the lowest severity floor.
+          for f in fixtures/*_safe.py fixtures/mcp_tools_clean.json; do
+            echo "checking $f"
+            python -m promptscan "$f" --severity INFO --fail-on INFO --include-tests
+          done
+
+      - name: Upload SARIF artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sarif-python-${{ matrix.python-version }}
+          path: |
+            self-scan.sarif
+            fixtures.sarif
+          if-no-files-found: ignore
+
+  code-scanning:
+    name: Upload self-scan to Code Scanning
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Scan this repository with promptscan
+        run: |
+          pip install -e .
+          promptscan promptscan --sarif promptscan.sarif --fail-on NEVER
+      - name: Upload SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: promptscan.sarif
+          category: promptscan

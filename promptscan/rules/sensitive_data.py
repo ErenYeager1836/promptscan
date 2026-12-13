@@ -158,20 +158,12 @@ class PromptLoggingRule(BaseRule):
                     )
                     return
 
-            completions = [lbl for lbl in labels if lbl.kind is TaintKind.LLM_OUTPUT]
-            if completions:
-                label = self.pick_label(completions)
-                self.report(
-                    node,
-                    message=(
-                        f"{label.origin_desc} is written to `{name}()`. Completions "
-                        f"echo the context they were given, so this sink can record "
-                        f"retrieved documents, system prompts, or user data."
-                    ),
-                    severity=Severity.LOW,
-                    confidence=Confidence.LOW,
-                    flow=self.flow_from_label(
-                        label, getattr(node, "lineno", 1), f"log sink {name}()"
-                    ),
-                )
-                return
+            # A third case - "any model completion written to any log sink" -
+            # was implemented and then deliberately removed. On the measured
+            # repositories it produced 46 findings on crewAI alone, almost all
+            # of them `logging.debug(f"stream delta: {chunk}")` inside provider
+            # adapters: true to the rule's letter, worth nothing to a reviewer,
+            # and enough volume to bury the findings that matter. Whether
+            # completions may be logged is a data-retention policy question,
+            # not something decidable from a call site. See the README's
+            # "What this cannot do" section.

@@ -31,11 +31,131 @@ NORMALISING_METHODS = frozenset({
 #: Direct boolean-returning string predicates on model output.
 PREDICATE_METHODS = frozenset({"startswith", "endswith", "__contains__"})
 
+#: Response fields that carry wire-protocol metadata rather than model-authored
+#: text. Streaming and tool-call dispatch compares these constantly
+#: (`if event.type == "response.created"`), and none of it is a security
+#: decision: the API protocol chooses these values, not the model. On the
+#: measured repositories this exclusion removed nearly every PS-105 false
+#: positive, because provider adapters are built almost entirely out of this
+#: one pattern.
+PROTOCOL_FIELDS = frozenset({
+    "type", "event", "event_type", "object", "role", "status", "state",
+    "finish_reason", "stop_reason", "stopreason", "done_reason",
+    "index", "id", "model", "created", "usage", "name", "kind",
+    "delta", "chunk", "block_type", "content_block_type", "mime_type",
+    "code", "error", "error_type", "reason", "phase", "stage",
+    "schema", "version", "format", "encoding", "mode", "method",
+    # Agent-framework tool-dispatch fields. `tool_call.tool == "search"` is
+    # the framework routing to a tool it registered, not a decision on prose.
+    "tool", "tool_name", "tool_input", "tool_use_id", "function",
+    "function_name", "arguments", "action", "action_input", "observation",
+})
+
+#: Variable-name fragments that mark a local as holding protocol metadata.
+PROTOCOL_NAME_FRAGMENTS = (
+    "_type", "type_", "event", "status", "finish_reason", "stop_reason",
+    "chunk", "delta", "block", "_kind", "state", "phase", "mime",
+)
+
+
+def _is_protocol_metadata(node: ast.expr) -> bool:
+    """
+    Whether an expression reads wire-protocol metadata rather than
+    model-authored text.
+    """
+    if isinstance(node, ast.Attribute):
+        return node.attr.lower() in PROTOCOL_FIELDS
+    if isinstance(node, ast.Subscript):
+        slice_node = node.slice
+        if isinstance(slice_node, ast.Constant) and isinstance(slice_node.value, str):
+            return slice_node.value.lower() in PROTOCOL_FIELDS
+        return False
+    if isinstance(node, ast.Name):
+        lowered = node.id.lower()
+        if lowered in PROTOCOL_FIELDS:
+            return True
+        return any(fragment in lowered for fragment in PROTOCOL_NAME_FRAGMENTS)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr in {"get", "pop"} and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                return first.value.lower() in PROTOCOL_FIELDS
+        return _is_protocol_metadata(node.func.value)
+    return False
+
+
+#: Keys of a provider response envelope. `"content" in message` is a
+#: field-presence check on a decoded API payload, not a verdict read out of
+#: model prose - so these are excluded from the `"literal" in x` form only.
+#: They are deliberately *not* in `PROTOCOL_FIELDS`, because `resp.content ==
+#: "ALLOW"` is the exact pattern PS-105 exists to catch.
+ENVELOPE_KEYS = frozenset({
+    "message", "messages", "content", "contents", "choices", "choice",
+    "text", "delta", "chunk", "candidates", "parts", "generations",
+    "tooluse", "tool_use", "toolresult", "tool_result", "tool_calls",
+    "toolcalls", "function_call", "functioncall", "arguments",
+    "metadata", "trace", "usage", "logprobs", "stop", "stop_reason",
+    "stopreason", "finish_reason", "role", "type", "index", "id", "name",
+    "error", "status", "event", "output", "output_text", "result",
+    "reasoning", "thinking", "citations", "annotations", "refusal",
+})
+
+
+def _looks_like_key_existence_check(node: ast.Compare) -> bool:
+    """
+    Whether `"content" in message` is a dict key-presence test rather than a
+    substring test on model text. Two signals, either sufficient:
+
+    * the literal names a provider response-envelope key, or
+    * the surrounding expression guards the container with `isinstance(x, dict)`.
+    """
+    if not node.ops or not isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        return False
+    left = node.left
+    if not (isinstance(left, ast.Constant) and isinstance(left.value, str)):
+        return False
+    return left.value.lower() in ENVELOPE_KEYS
+
+
+def _has_dict_isinstance_guard(test: ast.expr) -> bool:
+    """
+    Whether the test contains `isinstance(x, dict)`, which marks the whole
+    expression as payload destructuring rather than a decision on text.
+    """
+    for sub in ast.walk(test):
+        if not isinstance(sub, ast.Call):
+            continue
+        func = sub.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if name != "isinstance" or len(sub.args) < 2:
+            continue
+        expected = sub.args[1]
+        candidates = expected.elts if isinstance(expected, ast.Tuple) else [expected]
+        for candidate in candidates:
+            if isinstance(candidate, ast.Name) and candidate.id in {"dict", "list"}:
+                return True
+    return False
+
+
+def _is_verdict_literal(value: str) -> bool:
+    """
+    Whether a literal reads as a verdict the model was asked to emit, rather
+    than as markup or a delimiter the code is parsing.
+
+    `answer.startswith("<think")` and `arguments != ""` are text parsing, not
+    decisions. Both appeared as false positives on the evaluation repositories.
+    """
+    if not value or len(value) > MAX_VERDICT_LENGTH:
+        return False
+    if value[0] in "<>{}[]`|/\\#*-=\n\t ":
+        return False
+    return any(ch.isalnum() for ch in value)
+
 
 def _short_literals(node: ast.expr) -> List[str]:
-    """Returns the short string literals contained in `node`, if any."""
+    """Returns the short verdict-shaped string literals contained in `node`."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value] if len(node.value) <= MAX_VERDICT_LENGTH else []
+        return [node.value] if _is_verdict_literal(node.value) else []
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         found: List[str] = []
         for elt in node.elts:
@@ -70,6 +190,9 @@ class LLMSecurityDecisionRule(BaseRule):
     def on_test(self, node: ast.stmt, state: ScopeState) -> None:
         test = getattr(node, "test", None)
         if test is None:  # pragma: no cover - guarded by the walker
+            return
+
+        if _has_dict_isinstance_guard(test):
             return
 
         match = self._find_verdict_comparison(test, state)
@@ -123,6 +246,9 @@ class LLMSecurityDecisionRule(BaseRule):
         operands = [node.left] + list(node.comparators)
         ops = node.ops
 
+        if _looks_like_key_existence_check(node):
+            return None
+
         for index, op in enumerate(ops):
             left, right = operands[index], operands[index + 1]
 
@@ -168,6 +294,9 @@ class LLMSecurityDecisionRule(BaseRule):
         Model-output label for an expression, allowing normalising string
         methods (`resp.strip().lower()`) in between.
         """
+        if _is_protocol_metadata(node):
+            return None
+
         current = node
         for _ in range(4):
             if (
