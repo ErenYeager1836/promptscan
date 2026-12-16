@@ -1,5 +1,5 @@
 name: 'promptscan LLM Security Scanner'
-description: 'Static analysis for LLM-integrated Python code: untrusted input in prompts, model output in dangerous sinks. Native SARIF 2.1.0 for GitHub Code Scanning.'
+description: 'Static analysis for LLM apps: untrusted input in prompts and model output in dangerous sinks, with SARIF.'
 author: 'Nithishvelan M'
 branding:
   icon: 'shield'
